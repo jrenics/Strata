@@ -185,6 +185,31 @@ class Monitor(unittest.TestCase):
             self.assertEqual(len(handler.record[field]), 262144)
             self.assertTrue(handler.record[field + "_truncated"])
 
+    def test_the_row_link_reads_the_bodies_from_memory(self):
+        """The Monitor's Recent requests row links to /api/request-body. It reads the prompt and the answer the server
+        already holds in memory - nothing is written to disk - and answers 404 for a request it no longer keeps."""
+        self.assertFalse(hasattr(self.svc, "request_bodies_dir"))
+        self.chat()
+        self.settled()
+        row = self.request("/metrics?requests=all")[1]["requests"][0]
+        code, body = self.request("/api/request-body?id=" + row["id"])
+        self.assertEqual(code, 200)
+        self.assertIn("Say hello.", body["input"]["messages"][0]["content"])   # "input" arrives expanded, not escaped
+        self.assertIn("Hello", body["output"])
+        self.assertNotIn("_clock", body)                          # the record's own clock stays out of the reply
+        self.assertEqual(self.request("/api/request-body?id=" + "0" * 12)[0], 404)
+        self.assertEqual(self.request("/api/request-body?id=notanid")[0], 400)
+
+    def test_the_bodies_stop_where_the_row_window_does(self):
+        """One body per history row and no more: the store is the same 1000 rows the page can show, so a long run
+        cannot fill memory with prompts nobody can open any more."""
+        self.svc.api_bodies.update({f"{i:012x}": {"input": "old"} for i in range(1000)})
+        self.chat()
+        self.settled()
+        self.assertEqual(len(self.svc.api_bodies), 1000)
+        self.assertNotIn("000000000000", self.svc.api_bodies)      # the oldest went when the newest arrived
+        self.assertIn(self.request("/metrics?requests=all")[1]["requests"][0]["id"], self.svc.api_bodies)
+
     def test_queue_wait_and_loading_are_attributed_separately(self):
         self.engine.unload()
         entered, release = threading.Event(), threading.Event()
@@ -215,6 +240,98 @@ class Monitor(unittest.TestCase):
         self.assertGreater(records[1]["queue_s"], 0.02)
         self.assertLess(records[1]["load_s"], records[0]["load_s"])
         self.assertTrue(all(r["state"] == "completed" for r in records))
+
+    def says(self, answer):
+        """The engine answers `answer` (as test_server does), so a tool call can be driven without a model."""
+        def generate(ids, max_new, sampling, cancel, embeddings=None):
+            yield from self.tok.encode("</think>\n\n" + answer) + self.tok.encode("<|im_end|>", parse_special=True)
+        self.engine.generate = generate
+
+    PROPS = {"type": "object", "properties": {"city": {"type": "string"}}}
+
+    def tool(self, api):                                   # each API declares a tool in its own shape
+        if api == "openai":
+            return {"type": "function", "function": {"name": "get_weather", "parameters": self.PROPS}}
+        if api == "anthropic":
+            return {"name": "get_weather", "input_schema": self.PROPS}
+        return {"type": "function", "name": "get_weather", "parameters": self.PROPS}
+
+    def test_a_tool_call_is_kept_when_the_turn_answers_with_one(self):
+        """A turn that calls a tool emits no answer text at all, so without the calls the record of an agent's turn
+        is a reasoning line and nothing else. All three APIs, streamed and not: the call is the answer there."""
+        from serve.frontend import CALL_END, CALL_START
+        answer = "Let me check.\n" + CALL_START + '\n<function=get_weather>\n<parameter=city>\nParis\n' \
+                 "</parameter>\n</function>\n" + CALL_END
+        self.says(answer)
+        for api in ("openai", "anthropic", "responses"):
+            for stream in (False, True):
+                with self.subTest(api=api, stream=stream):
+                    path = {"openai": "/v1/chat/completions", "anthropic": "/v1/messages",
+                            "responses": "/v1/responses"}[api]
+                    body = ({"messages": [{"role": "user", "content": "Weather in Paris?"}], "max_tokens": 256}
+                            if api != "responses" else {"input": "Weather in Paris?"})
+                    body["tools"] = [self.tool(api)]
+                    if stream:
+                        body["stream"] = True
+                    self.assertEqual(self.request(path, body)[0], 200)
+                    self.settled()
+                    record = self.latest()
+                    got = [(c["name"], json.loads(c["arguments"])) for c in record["tool_calls"]]
+                    self.assertEqual(got, [("get_weather", {"city": "Paris"})], record)
+                    self.assertFalse(record["tool_calls_truncated"])
+        self.svc.api_requests.clear()
+
+    def test_the_two_downloads_are_built_by_the_server(self):
+        """One row, two files: the body as JSON, and the same request as a Markdown page to read in an editor. Both
+        come from memory and both say so; neither is written to disk."""
+        self.chat()
+        self.settled()
+        row = self.request("/metrics?requests=all")[1]["requests"][0]
+        for fmt, kind, name in (("json", "application/json", ".json"), ("md", "text/markdown", ".md")):
+            with self.subTest(fmt=fmt):
+                code, text, headers = self.raw("/api/request-body?id=" + row["id"] + "&format=" + fmt)
+                self.assertEqual(code, 200)
+                self.assertIn(kind, headers["Content-Type"])
+                self.assertEqual(headers["Content-Disposition"],
+                                 f'attachment; filename="strata-request-{row["id"]}{name}"')
+                self.assertIn(row["id"], text)
+        self.assertEqual(self.request("/api/request-body?id=" + row["id"] + "&format=exe")[0], 400)
+
+    def test_the_markdown_page_reads_a_chat_request_too(self):
+        """The page is written from the record, and the three APIs spell the prompt differently: Chat Completions
+        sends "messages", Responses sends "input". Both must show the words, or most rows would open on an empty
+        page."""
+        self.chat()
+        self.settled()
+        row = self.request("/metrics?requests=all")[1]["requests"][0]
+        page = self.raw("/api/request-body?id=" + row["id"] + "&format=md")[1]
+        self.assertIn("Say hello.", page)                            # the user's words, not an escaped string
+        self.assertIn("Hello", page)                                 # the answer
+        self.assertNotIn("\\\"", page)
+
+        self.request("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"},
+                                                           {"role": "assistant", "content": "Hello."},
+                                                           {"role": "user", "content": "Again."}],
+                                             "max_tokens": 64})
+        self.settled()
+        page = self.raw("/api/request-body?id=" + self.request("/metrics?requests=all")[1]["requests"][0]["id"] +
+                        "&format=md")[1]
+        for line in ("### [0] `message` — user", "### [1] `message` — assistant", "### [2] `message` — user"):
+            self.assertIn(line, page)
+        self.assertIn("Again.", page)
+
+        # the other spelling: a Responses request sends "input"
+        self.request("/v1/responses", {"input": [{"role": "user", "content": [{"type": "input_text",
+                                                                              "text": "Over here."}]}]})
+        self.settled()
+        page = self.raw("/api/request-body?id=" + self.request("/metrics?requests=all")[1]["requests"][0]["id"] +
+                        "&format=md")[1]
+        self.assertIn("Over here.", page)
+        self.assertIn("### [0] `message` — user", page)
+
+    def raw(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=10) as response:
+            return response.status, response.read().decode(), dict(response.headers)
 
     def test_page_and_relative_assets_are_served(self):
         code, html = self.request("/api-monitor")

@@ -405,7 +405,7 @@ function render(m) {
   }
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
+  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.request_bodies);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
 }
@@ -463,10 +463,10 @@ function pcieLink(hw) {
 }
 
 // The Speed card's min and max (#4968, from PR #4968 by noahark): the slowest and the fastest of the newest SPEED_KEPT requests, the same
-// window the server keeps (GET /metrics?requests=all, newest last in its deque of 500). The page adds every polled request to its own
+// window the server keeps (GET /metrics?requests=all, newest last in its deque of 1000). The page adds every polled request to its own
 // map and drops the oldest past SPEED_KEPT, so an extreme the server has let go of is gone here too. A new totals window (a server
 // restart) starts the map afresh from one full pull.
-const SPEED_KEPT = 500;
+const SPEED_KEPT = 1000;
 let speedWin = new Map(), speedWinSince = null;
 function keepNewest(map, cap) {
   if (map.size <= cap) return map;
@@ -496,7 +496,7 @@ function fillSpeedRange() {
   for (const [id, key, d] of [["sr-speed", "decode", 1], ["sr-prefill", "prefill", 0]]) {
     const r = range[key], el = $(id);
     el.textContent = r ? `min ${fmt(r.min, d)} · max ${fmt(r.max, d)}` : "";
-    el.title = r ? `The slowest and the fastest of the last ${fmt(r.n)} requests. The server keeps up to 500.` : "";
+    el.title = r ? `The slowest and the fastest of the last ${fmt(r.n)} requests. The server keeps up to 1000.` : "";
   }
 }
 // Power and temperature averages (#4968): a sample is taken at each poll while the server is working (queued, reading or generating;
@@ -587,7 +587,7 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-note").hidden = !c.queued;
 }
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, bodies) {
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
@@ -759,7 +759,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   const anyHit = requests.some((r) => r.hit_rate != null);
   $("req-hit").hidden = !anyHit;
   if (!requests.length) {
-    body.innerHTML = `<tr><td colspan="${anyHit ? 9 : 8}" class="muted">No requests yet</td></tr>`;
+    body.innerHTML = `<tr><td colspan="${anyHit ? 10 : 9}" class="muted">No requests yet</td></tr>`;
   } else {
     const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
                    disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"],
@@ -774,9 +774,16 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
       // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
       const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
       const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
+      // The prompt and the answer live in the server's memory while it runs; with the monitor off there is nothing
+      // to open, so the row shows a dash rather than a link that answers 404. Both files are built by the server
+      // when the link is clicked: the JSON as it is, the Markdown to read in an editor.
+      const dl = (fmt, label, hint) => bodies && r.id
+        ? `<a href="/api/request-body?id=${esc(r.id)}&format=${fmt}" download title="${hint}">${label}</a>`
+        : "";
+      const link = bodies && r.id ? `${dl("json", "Download Json", "The request and response as JSON")} · ${dl("md", "Download Md", "The same, as a page to read")}` : "–";
       return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span>${proj}</td><td class="num">${fmt(r.prompt_tokens)}</td>
         <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
-        ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
+        ${anyHit ? `<td class="num">${hit}</td>` : ""}<td class="num">${fmt(r.duration_s, 1)} s</td><td class="num">${link}</td></tr>`;
     }).join("");
   }
   const all = $("req-all");

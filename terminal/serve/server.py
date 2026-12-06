@@ -329,6 +329,7 @@ from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # no
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
+from serve import request_body  # noqa: E402
 from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
@@ -4646,7 +4647,11 @@ class Service:
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
-        self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
+        self.history = collections.deque(maxlen=1000)   # the last finished requests, newest last (GET /metrics)
+        # the prompt and the answer of each finished request, held in memory while the server runs and dropped at
+        # restart. Keyed by the /metrics history record's id, because that is the id the Monitor's row links with.
+        # Bounded to the same window as the history, so it cannot grow past what the Monitor can ask for.
+        self.api_bodies = collections.OrderedDict()
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
@@ -5725,6 +5730,9 @@ class Service:
                   if isinstance(req.get("response_format"), dict) else None,
                   "input": inp, "input_truncated": inp_truncated,
                   "output": "", "reasoning": "", "output_truncated": False, "reasoning_truncated": False,
+                  # the calls this request made, in order: a turn that calls a tool emits no answer text, so without
+                  # these the record of an agent's turn is a reasoning line and nothing else
+                  "tool_calls": [], "tool_calls_truncated": False,
                   "queue_s": 0.0, "load_s": 0.0, "first_token_s": None,
                   "_clock": time.perf_counter()}
         with self.status_lock:
@@ -5741,7 +5749,7 @@ class Service:
                     return None
                 return {k: v for k, v in record.items() if not k.startswith("_")}
             return [{k: v for k, v in r.items()
-                     if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
+                     if k not in ("input", "output", "reasoning", "tool_calls", "response") and not k.startswith("_")}
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
                     for r in reversed(records)]
 
@@ -5808,7 +5816,10 @@ class Service:
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
-                "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
+                # whether the row's View link has anything to open: the prompt and the answer are kept only while
+                # the monitor is on, so with it off the page shows a dash instead of a link that answers 404
+                "requests_kept": len(hist), "request_bodies": bool(self.api_monitor), "totals": totals,
+                "hardware": tel["now"],
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now}
 
@@ -7067,6 +7078,13 @@ class Service:
                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             self.history.append(record)
+                            if trace is not None:
+                                # keep the request's prompt and answer next to the row above it, so the Monitor's
+                                # View link reads them from here and not from a file. Same window as the history:
+                                # the oldest goes when the newest arrives. (The lock is the one above already held.)
+                                self.api_bodies[record["id"]] = trace
+                                while len(self.api_bodies) > 1000:
+                                    self.api_bodies.popitem(last=False)
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
                                 t["requests"] += 1
@@ -7623,6 +7641,7 @@ def make_handler(svc: Service):
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
+        CALL_ITEMS = ("function_call", "custom_tool_call")  # the Responses output items that are a tool call
 
         def log_message(self, fmt, *args):
             pass
@@ -8189,6 +8208,40 @@ def make_handler(svc: Service):
                                {"error": {"message": "request no longer retained"}} if records is None else
                                records if request_id else {"requests": records, "retention": 100, "persistent": False,
                                                           "loaded": svc.loaded(), "auto_load": hasattr(svc.engine, "restart")})
+                return
+            if path == "/api/request-body":
+                if self._authorized():
+                    qs = parse_qs(urlsplit(self.path).query)
+                    request_id = qs.get("id", [None])[0]
+                    fmt = (qs.get("format") or ["json"])[0]
+                    if not request_id or not re.fullmatch(r"[0-9a-f]{12}", request_id):
+                        self._json(400, {"error": {"message": "invalid request id"}})
+                    elif fmt not in ("json", "md"):
+                        self._json(400, {"error": {"message": "format must be json or md"}})
+                    else:
+                        # in memory, not on disk: gone at restart, and never written anywhere else. The copy is
+                        # taken under the lock and the file built outside it, which a request's own bookkeeping holds.
+                        with svc.status_lock:
+                            trace = dict(svc.api_bodies[request_id]) if request_id in svc.api_bodies else None
+                        if trace is not None:
+                            trace = {k: v for k, v in trace.items() if not k.startswith("_")}
+                        if trace is None:
+                            self._json(404, {"error": {"message": "request body not found"}})
+                        else:
+                            if fmt == "md":
+                                raw = request_body.reading_markdown(trace, request_id).encode("utf-8")
+                                kind, suffix = "text/markdown; charset=utf-8", "md"
+                            else:
+                                raw = request_body.pretty_json(trace, request_id).encode("utf-8")
+                                kind, suffix = "application/json; charset=utf-8", "json"
+                            self.send_response(200)
+                            self.send_header("Content-Type", kind)
+                            self._cors()
+                            self.send_header("Content-Disposition",
+                                             f'attachment; filename="strata-request-{request_id}.{suffix}"')
+                            self.send_header("Content-Length", str(len(raw)))
+                            self.end_headers()
+                            self.wfile.write(raw)
                 return
             if path == "/api/expert-heat":                   # #5723: the web page's Experts view (serve/expert_heat.py)
                 if self._authorized():
@@ -8758,24 +8811,63 @@ def make_handler(svc: Service):
             return self._captured(items, api)
 
         def _captured(self, items, api):
+            # A turn that answers by calling a tool emits no answer text at all, only the call: for an agent that is
+            # most turns, so without these the Monitor's rows would read empty on the requests that matter. The calls
+            # are kept beside the text, in the order they were made, under the same bound.
+            calls, open_call, seen = self.record["tool_calls"], [None], {}
+
+            def note(name, arguments):
+                """Name a call (which opens a new one) or add a piece of arguments to the open one. Called under the
+                lock: the Monitor reads these records while this stream is still running."""
+                if name is not None:
+                    open_call[0] = {"name": name, "arguments": ""}
+                    calls.append(open_call[0])
+                elif open_call[0] is not None and arguments:
+                    held = sum(len(c["arguments"]) for c in calls)
+                    if held + len(arguments) > 262144:
+                        open_call[0]["arguments"] = open_call[0]["arguments"][:max(0, 262144 - held)]
+                        self.record["tool_calls_truncated"] = True
+                    else:
+                        open_call[0]["arguments"] += arguments
+
             try:
                 for item in items:
                     if item is not None:
+                        pieces = []                            # (name or None, argument text) for this item
                         if api == "openai":
                             delta = item["choices"][0]["delta"]
                             content, reasoning = delta.get("content", ""), delta.get("reasoning_content", "")
                             usage, timings = item.get("usage"), item.get("timings")
+                            for tc in delta.get("tool_calls") or []:   # one per index, opened by its first piece
+                                fn = tc.get("function") or {}
+                                at = tc.get("index", 0)
+                                pieces.append((fn.get("name") if at not in seen else None, fn.get("arguments") or ""))
+                                seen[at] = True
                         elif api == "responses":
                             kind = item["type"]
                             content = item["delta"] if kind == "response.output_text.delta" else ""
                             reasoning = item["delta"] if kind == "response.reasoning_text.delta" else ""
                             usage, timings = (item.get("response") or {}).get("usage"), None
+                            added = item.get("item") or {}
+                            if kind == "response.output_item.added" and added.get("type") in self.CALL_ITEMS \
+                                    and added.get("name"):            # a tool_search_call names nothing: not a call
+                                pieces.append((added["name"], None))
+                            elif kind in ("response.function_call_arguments.delta",
+                                          "response.custom_tool_call_input.delta"):
+                                pieces.append((None, item.get("delta") or ""))
                         else:
                             _, event = item
                             delta = event.get("delta", {})
                             content, reasoning = delta.get("text", ""), delta.get("thinking", "")
                             usage, timings = event.get("usage"), None
+                            block = event.get("content_block") or {}
+                            if event.get("type") == "content_block_start" and block.get("type") == "tool_use":
+                                pieces.append((block.get("name") or "", None))
+                            elif delta.get("type") == "input_json_delta":
+                                pieces.append((None, delta.get("partial_json") or ""))
                         with svc.status_lock:
+                            for name, arguments in pieces:
+                                note(name, arguments)
                             for name, value in (("output", content), ("reasoning", reasoning)):
                                 if value:
                                     cur = self.record[name]

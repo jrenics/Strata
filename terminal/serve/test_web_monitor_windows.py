@@ -1,5 +1,5 @@
 """#4968 (PR by noahark, revised): the Monitor tab's model card, the Speed card's min and max, and the power / temperature averages.
-The min and max cover the newest 500 requests, as many as the server keeps, so an extreme the server has let go of is gone from the
+The min and max cover the newest 1000 requests, as many as the server keeps, so an extreme the server has let go of is gone from the
 page too; the averages weigh each poll by the seconds since the one before it (at most 2), leave idle time out, keep a missing sensor
 out of its own average and start afresh with a new totals window or another model. Tooltips are plain English title= text (the tab is
 English-only): no tooltip box of the page's own and no catalog keys. Runs app.js's own functions under node with stand-ins.
@@ -23,7 +23,7 @@ def block(text: str, start: str, end: str) -> str:
 
 
 def run(script: str):
-    # the script goes in a file: a Windows command line is too short for the 600-request fixture
+    # the script goes in a file: a Windows command line is too short for the 1200-request fixture
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "monitor_windows.js"
         path.write_text(script, encoding="utf-8")
@@ -42,19 +42,20 @@ class MonitorWindows(unittest.TestCase):
                      + block(app, "const HW_GAP_S", "\nfunction renderMonitor("))
 
     def test_min_and_max_drop_an_extreme_the_server_no_longer_keeps(self):
-        # 600 requests, oldest first; the slowest (1 t/s) is request 50, the fastest (999 t/s) request 550
+        # 1200 requests, oldest first; the slowest (1 t/s) is request 50, past the window the server keeps, and the
+        # fastest (999 t/s) request 550, inside it
         rows = [{"id": f"r{i}", "time": 1000 + i, "decode_tok_s": 1 if i == 50 else 999 if i == 550 else 20 + i % 7,
-                 "prompt_tokens": 1000, "reused": 200, "prompt_ms": 400} for i in range(600)]
+                 "prompt_tokens": 1000, "reused": 200, "prompt_ms": 400} for i in range(1200)]
         got = run(self.code + f"""
 let m = new Map(); for (const r of {json.dumps(rows)}) m.set(r.id, r);
 m = keepNewest(m, SPEED_KEPT); speedWin = m; fillSpeedRange();
 process.stdout.write(JSON.stringify({{size: m.size, oldest: Math.min(...[...m.values()].map(r => r.time)), range: speedRange([...m.values()]),
   text: $('sr-speed').textContent, title: $('sr-speed').title, prefill: $('sr-prefill').textContent}}));""")
-        self.assertEqual(got["size"], 500)
-        self.assertEqual(got["oldest"], 1100)
-        self.assertEqual(got["range"]["decode"], {"min": 20, "max": 999, "n": 500})
+        self.assertEqual(got["size"], 1000)
+        self.assertEqual(got["oldest"], 1200)
+        self.assertEqual(got["range"]["decode"], {"min": 20, "max": 999, "n": 1000})
         self.assertEqual(got["text"], "min 20.0 · max 999.0")
-        self.assertEqual(got["title"], "The slowest and the fastest of the last 500 requests. The server keeps up to 500.")
+        self.assertEqual(got["title"], "The slowest and the fastest of the last 1000 requests. The server keeps up to 1000.")
         self.assertEqual(got["prefill"], "min 2000 · max 2000")            # 800 read tokens in 0.4 s
 
     def test_averages_weigh_time_cap_gaps_and_leave_idle_and_missing_sensors_out(self):

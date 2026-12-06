@@ -22,34 +22,50 @@ def requests_block(text: str) -> str:
 
 @unittest.skipUnless(NODE, "node is needed to run the page's own code")
 class WebTable(unittest.TestCase):
-    def table(self, requests):
+    def rows(self, requests, bodies=True):
+        """What the page puts in the table, run under node with stand-ins."""
         app = (WEB / "app.js").read_text(encoding="utf-8")
         script = ("const els = {}; const $ = (id) => (els[id] ||= {id, innerHTML: '', hidden: false});\n"
                   "const esc = (s) => String(s); const fmt = (n, d = 0) => (n == null ? '–' : Number(n).toFixed(d)); let reqShowAll = false;\n"
-                  f"function run(requests) {{\n{requests_block(app)}\n}}\nrun({json.dumps(requests)});\n"
+                  f"function run(requests, bodies) {{\n{requests_block(app)}\n}}\n"
+                  f"run({json.dumps(requests)}, {json.dumps(bodies)});\n"
                   "console.log(JSON.stringify({hidden: $('req-hit').hidden, body: $('req-body').innerHTML}));")
         done = subprocess.run([NODE, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True)
-        out = json.loads(done.stdout)
+        return json.loads(done.stdout)
+
+    def table(self, requests, bodies=True):
+        out = self.rows(requests, bodies)
         return out["hidden"], [len(re.findall(r"<td", row)) for row in out["body"].split("</tr>") if "<td" in row]
 
     ROW = {"time": 1, "finish": "stop", "prompt_tokens": 200, "reused": 0, "output_tokens": 50, "prompt_ms": 100,
-           "decode_tok_s": 80, "duration_s": 1.2}
+           "decode_tok_s": 80, "duration_s": 1.2, "id": "abc123def456"}
 
     def test_a_mac_run_has_no_hit_rate_column(self):
         hidden, cells = self.table([dict(self.ROW, hit_rate=None), dict(self.ROW)])
         self.assertTrue(hidden)
-        self.assertEqual(cells, [8, 8])
+        self.assertEqual(cells, [9, 9])
 
     def test_one_request_with_a_hit_rate_shows_the_column_for_all(self):
         hidden, cells = self.table([dict(self.ROW, hit_rate=0.91, pcie_share=0.05), dict(self.ROW, hit_rate=None)])
         self.assertFalse(hidden)
-        self.assertEqual(cells, [9, 9])
+        self.assertEqual(cells, [10, 10])
 
     def test_the_empty_table_spans_the_columns_shown(self):
         hidden, _ = self.table([])
         self.assertTrue(hidden)
         app = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('colspan="${anyHit ? 9 : 8}"', requests_block(app))
+        self.assertIn('colspan="${anyHit ? 10 : 9}"', requests_block(app))
+
+    def test_the_two_downloads_only_when_the_server_keeps_the_bodies(self):
+        # with the monitor off the server holds no prompt or answer, so the row is a dash and not a link to a 404
+        with_bodies = self.rows([self.ROW], bodies=True)["body"]
+        without = self.rows([self.ROW], bodies=False)["body"]
+        self.assertIn('href="/api/request-body?id=abc123def456&format=json"', with_bodies)
+        self.assertIn('href="/api/request-body?id=abc123def456&format=md"', with_bodies)
+        self.assertIn("Download Json", with_bodies)
+        self.assertIn("Download Md", with_bodies)
+        self.assertNotIn("/api/request-body", without)
+        self.assertTrue(without.rstrip().endswith("<td class=\"num\">–</td></tr>"))
 
     def test_the_header_cell_is_the_one_the_page_hides(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")

@@ -488,7 +488,7 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | The same for Prometheus with vLLM's metric names | `GET /metrics` with `Accept: text/plain` or `?format=prometheus` |
 | Request totals in llama-server's metric names | `GET /metrics/prometheus` |
 | The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
-| API request monitor ([below](#api-request-monitor)) | `GET /api-monitor`, `GET /api/requests` |
+| API request monitor ([below](#api-request-monitor)) | `GET /api-monitor`, `GET /api/requests`, `GET /api/request-body` |
 
 ```python
 from openai import OpenAI
@@ -1020,6 +1020,20 @@ controls, active and queued requests, request bodies, output, separate reasoning
 first-token and decode timings. `GET /api/requests` returns summaries and `GET /api/requests?id=<id>` one request. The
 monitor keeps the newest 100 requests in memory until restart, 262,144 characters per field, with visible truncation flags.
 Headers are not recorded. Treat the history as sensitive when Strata is reachable from a network, and set an API key.
+
+The Monitor tab's Recent requests rows each carry two downloads for that request, built by the server when the link is
+clicked from the record it already holds in memory: **Download Json** (`GET /api/request-body?id=<id>`) and
+**Download Md** (`GET /api/request-body?id=<id>&format=md`). The JSON is the record with the request's own `input`
+expanded, so it reads in an editor. The Markdown is a page for the same request: timings and token counts in a table,
+then the answer, the reasoning and any tool calls in code blocks, then the prompt, the instructions and the tools. Both
+name the request id. Nothing is written to disk, and both are gone at restart. Both cover the newest 1000 requests,
+the same window as the rows. With the monitor off there is nothing to open, so the page shows a dash where the links
+would be.
+
+A request that answers by calling a tool emits no answer text at all, so on those turns the record holds the calls
+instead: a `tool_calls` list of name and arguments, in the order they were made, on all three APIs, streamed or not.
+That covers most of an agent's turns, and without it those rows read empty. The arguments are held to the same
+262,144 characters as the answer, with `tool_calls_truncated` to say when they are not.
 
 ---
 
